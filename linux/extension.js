@@ -1804,6 +1804,25 @@ export default class SnmpBarExtension extends Extension {
                 titleRow.style = (titleRow.style || '') + ' margin-bottom: 6px;';
             }
 
+            if (conn.error) {
+                const errorColor = isDarkMode ? '#f66151' : '#c01c28';
+                const errorRow = new St.BoxLayout({
+                    vertical: false,
+                    y_align: Clutter.ActorAlign.CENTER,
+                    style: 'margin-left: 24px; margin-top: 2px; margin-bottom: 4px;',
+                });
+                errorRow.add_child(new St.Icon({
+                    icon_name: 'dialog-warning-symbolic',
+                    icon_size: 12,
+                    style: `margin-right: 5px; color: ${errorColor};`,
+                }));
+                errorRow.add_child(new St.Label({
+                    text: conn.error,
+                    style: `color: ${errorColor}; font-size: 11px; font-weight: 600;`,
+                }));
+                cardBox.add_child(errorRow);
+            }
+
             // 1. Lokale Speedtest-Telemetrie (Heimat-Gateway)
             if (cIdx === 0) {
                 if (this._isSpeedtesting) {
@@ -2304,6 +2323,13 @@ export default class SnmpBarExtension extends Extension {
         // Zugangsdaten nur im Speicher zusammensetzen und per stdin ans Backend geben (nie per argv)
         let missing = false;
         for (const c of conns) {
+            if (c.version === 'v3') {
+                c.v3_auth_pass = this._secretOrLegacy(Secrets.v3AuthKey(c.id));
+                c.v3_priv_pass = this._secretOrLegacy(Secrets.v3PrivKey(c.id));
+                delete c.community;
+                if (!c.v3_auth_pass) missing = true;
+                continue;
+            }
             const comm = this._secretOrLegacy(Secrets.communityKey(c.id), c.community || '');
             if (!comm) missing = true;
             c.community = comm || 'public';
@@ -2369,7 +2395,8 @@ export default class SnmpBarExtension extends Extension {
         if (!data || data.status !== 'ok') {
             this._downLabel.set_text('↓  Offline');
             this._upLabel.set_text('↑  Offline');
-            this._buildMenu(null);
+            // Mit Daten aufbauen, wenn es etwas zu melden gibt (z. B. SNMPv3-Anmeldung abgelehnt)
+            this._buildMenu(data?.connections?.some(c => c.error) ? data : null);
             return;
         }
 

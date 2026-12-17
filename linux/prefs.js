@@ -197,9 +197,9 @@ export default class SnmpBarPreferences extends ExtensionPreferences {
                         persistSecret(key, c.community);
                 }
                 // Einträge gelöschter Verbindungen aus dem Schlüsselbund entfernen
-                const ids = new Set(list.map(c => Secrets.communityKey(c.id)));
+                const ids = new Set(list.flatMap(c => Secrets.connectionKeys(c.id)));
                 for (const key of Object.keys(secretCache)) {
-                    if (key.startsWith('snmp-community:') && !ids.has(key))
+                    if (Secrets.isConnectionKey(key) && !ids.has(key))
                         persistSecret(key, '');
                 }
             }
@@ -715,6 +715,8 @@ export default class SnmpBarPreferences extends ExtensionPreferences {
         snmpPage.add(connsGroup);
 
         let connRows = [];
+        // Treffer der letzten Schnittstellensuche je Verbindung; bleiben über den Neuaufbau der Liste erhalten
+        const walkResults = new Map();
         const clearConnRows = () => {
             for (const r of connRows) {
                 connsGroup.remove(r);
@@ -731,6 +733,7 @@ export default class SnmpBarPreferences extends ExtensionPreferences {
                     title: conn.name || `Gerät ${cIdx + 1}`,
                     subtitle: `Host: ${conn.host || '--'} | ${conn.interfaces ? conn.interfaces.length : 0} Schnittstellen`,
                     show_enable_switch: false,
+                    expanded: walkResults.has(conn.id),
                 });
 
                 if (cIdx > 0) {
@@ -901,9 +904,62 @@ export default class SnmpBarPreferences extends ExtensionPreferences {
                 verRow.connect('notify::selected', () => {
                     const map = ['v2c', 'v1', 'v3'];
                     conn.version = map[verRow.selected];
+                    updateVersionRows();
                     saveConnections(list);
                 });
                 connExpander.add_row(verRow);
+
+                // 5b. SNMPv3-Zugang (immer Auth-Priv mit AES-128). Kennwörter gehen direkt in den Schlüsselbund.
+                const v3UserRow = new Adw.EntryRow({
+                    title: _('SNMPv3-Benutzer'),
+                    text: conn.v3_user || '',
+                });
+                v3UserRow.connect('changed', (entry) => {
+                    conn.v3_user = entry.text.trim();
+                    saveConnections(list);
+                });
+
+                const v3AuthProtos = ['SHA256', 'SHA384', 'SHA512'];
+                const v3AuthRow = new Adw.ComboRow({
+                    title: _('Authentifizierung'),
+                    subtitle: _('Wie am Gerät eingestellt; Verschlüsselung ist immer AES128'),
+                    model: Gtk.StringList.new(['HMAC-SHA256', 'HMAC-SHA384', 'HMAC-SHA512']),
+                    selected: Math.max(0, v3AuthProtos.indexOf(conn.v3_auth_proto)),
+                });
+                v3AuthRow.connect('notify::selected', () => {
+                    conn.v3_auth_proto = v3AuthProtos[v3AuthRow.selected];
+                    saveConnections(list);
+                });
+
+                // Ein Kennwort für Authentifizierung und Verschlüsselung. Gespeichert wird
+                // erst mit „Übernehmen“ (oder Enter); ein früher getrennt abgelegtes zweites Kennwort entfällt dabei.
+                const v3PassRow = new Adw.PasswordEntryRow({
+                    title: _('SNMPv3-Kennwort'),
+                    text: secretCache[Secrets.v3AuthKey(conn.id)] || '',
+                });
+                const v3ApplyButton = new Gtk.Button({
+                    label: _('Übernehmen'),
+                    valign: Gtk.Align.CENTER,
+                    css_classes: ['suggested-action'],
+                });
+                const applyV3Password = async () => {
+                    const ok = await persistSecret(Secrets.v3AuthKey(conn.id), v3PassRow.text);
+                    if (!ok) return;
+                    await persistSecret(Secrets.v3PrivKey(conn.id), '');
+                    toast(v3PassRow.text === '' ? _('SNMPv3-Kennwort gelöscht.') : _('SNMPv3-Kennwort gespeichert.'));
+                };
+                v3ApplyButton.connect('clicked', applyV3Password);
+                v3PassRow.connect('entry-activated', applyV3Password);
+                v3PassRow.add_suffix(v3ApplyButton);
+                const v3Rows = [v3UserRow, v3AuthRow, v3PassRow];
+                v3Rows.forEach(row => connExpander.add_row(row));
+
+                const updateVersionRows = () => {
+                    const isV3 = conn.version === 'v3';
+                    commRow.visible = !isV3;
+                    v3Rows.forEach(row => { row.visible = isV3; });
+                };
+                updateVersionRows();
 
                 // --- Schnittstellen-Liste dieser Verbindung ---
                 const ifacesHeader = new Adw.ActionRow({
@@ -1025,6 +1081,62 @@ export default class SnmpBarPreferences extends ExtensionPreferences {
                 });
                 connExpander.add_row(walkResultsExpander);
 
+                // Trefferliste: Schnittstellen mit Verkehr zuerst und grün markiert, übrige abgeblendet
+                let discRows = [];
+                const showWalkResults = (found) => {
+                    discRows.forEach(r => walkResultsExpander.remove(r));
+                    discRows = [];
+                    const curIndices = new Set((conn.interfaces || []).map(i => i.index));
+                    const sorted = [...found].sort((a, b) => Number(b.is_up) - Number(a.is_up));
+                    const online = sorted.filter(i => i.is_up).length;
+                    walkResultsExpander.title = _('Gefundene Schnittstellen');
+                    walkResultsExpander.subtitle = `${online} online von ${sorted.length}`;
+
+                    sorted.forEach(discIface => {
+                        const details = [`Index: ${discIface.index}`];
+                        if (discIface.speed_mbps > 0) details.push(`Speed: ${discIface.speed_mbps} Mbit`);
+                        const discRow = new Adw.ActionRow({
+                            title: discIface.display_name,
+                            subtitle: details.join(' | '),
+                        });
+                        const state = new Gtk.Box({ spacing: 6, valign: Gtk.Align.CENTER, width_request: 84 });
+                        state.append(new Gtk.Image({
+                            icon_name: discIface.is_up ? 'emblem-ok-symbolic' : 'window-close-symbolic',
+                            css_classes: [discIface.is_up ? 'success' : 'dim-label'],
+                        }));
+                        state.append(new Gtk.Label({
+                            label: discIface.is_up ? 'Online' : 'Offline',
+                            css_classes: discIface.is_up ? ['success', 'heading'] : ['dim-label'],
+                        }));
+                        discRow.add_prefix(state);
+
+                        const isAdded = curIndices.has(discIface.index);
+                        const addBtn = new Gtk.Button({
+                            label: isAdded ? _('Hinzugefügt') : _('Überwachen'),
+                            sensitive: !isAdded,
+                            valign: Gtk.Align.CENTER,
+                        });
+                        addBtn.connect('clicked', () => {
+                            conn.interfaces.push({
+                                id: `if_${discIface.index}`,
+                                name: discIface.alias || discIface.name,
+                                index: discIface.index,
+                                icon: discIface.suggested_icon || 'network-wired-symbolic',
+                                show_graph: true,
+                            });
+                            saveConnections(list);
+                            // Baut die Seite neu auf; die Treffer stehen danach wieder da (walkResults)
+                            renderConnections();
+                        });
+                        discRow.add_suffix(addBtn);
+                        walkResultsExpander.add_row(discRow);
+                        discRows.push(discRow);
+                    });
+                    walkResultsExpander.visible = true;
+                    walkResultsExpander.expanded = true;
+                };
+                if (walkResults.has(conn.id)) showWalkResults(walkResults.get(conn.id));
+
                 walkBtn.connect('clicked', () => {
                     walkBtn.sensitive = false;
                     spinner.visible = true;
@@ -1037,7 +1149,13 @@ export default class SnmpBarPreferences extends ExtensionPreferences {
                             Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
                         );
 
-                        proc.communicate_utf8_async(JSON.stringify({ community: conn.community || 'public' }), null, (source, res) => {
+                        const credentials = conn.version === 'v3' ? {
+                            v3_user: conn.v3_user || '',
+                            v3_auth_proto: conn.v3_auth_proto || 'SHA256',
+                            v3_auth_pass: secretCache[Secrets.v3AuthKey(conn.id)] || '',
+                            v3_priv_pass: secretCache[Secrets.v3PrivKey(conn.id)] || '',
+                        } : { community: conn.community || 'public' };
+                        proc.communicate_utf8_async(JSON.stringify(credentials), null, (source, res) => {
                             spinner.stop();
                             spinner.visible = false;
                             walkBtn.sensitive = true;
@@ -1046,42 +1164,10 @@ export default class SnmpBarPreferences extends ExtensionPreferences {
                                 const [, stdout] = source.communicate_utf8_finish(res);
                                 if (stdout) {
                                     const data = JSON.parse(stdout);
+                                    if (data.status === 'error') toast(data.message);
                                     if (data.status === 'ok' && data.discovered_interfaces) {
-                                        const curIndices = new Set((conn.interfaces || []).map(i => i.index));
-
-                                        data.discovered_interfaces.forEach(discIface => {
-                                            const discRow = new Adw.ActionRow({
-                                                title: discIface.display_name,
-                                                subtitle: `Index: ${discIface.index} | Status: ${discIface.is_up ? '{Online}' : '{Offline}'} | Speed: ${discIface.speed_mbps} Mbit`,
-                                            });
-
-                                            const isAdded = curIndices.has(discIface.index);
-                                            const addBtn = new Gtk.Button({
-                                                label: isAdded ? _('Hinzugefügt') : _('Überwachen'),
-                                                sensitive: !isAdded,
-                                                valign: Gtk.Align.CENTER,
-                                            });
-
-                                            addBtn.connect('clicked', () => {
-                                                conn.interfaces.push({
-                                                    id: `if_${discIface.index}`,
-                                                    name: discIface.alias || discIface.name,
-                                                    index: discIface.index,
-                                                    icon: discIface.suggested_icon || 'network-wired-symbolic',
-                                                    show_graph: true,
-                                                });
-                                                saveConnections(list);
-                                                addBtn.label = _('Hinzugefügt');
-                                                addBtn.sensitive = false;
-                                                renderConnections();
-                                            });
-
-                                            discRow.add_suffix(addBtn);
-                                            walkResultsExpander.add_row(discRow);
-                                        });
-
-                                        walkResultsExpander.visible = true;
-                                        walkResultsExpander.expanded = true;
+                                        walkResults.set(conn.id, data.discovered_interfaces);
+                                        showWalkResults(data.discovered_interfaces);
                                     }
                                 }
                             } catch (e) {
@@ -1102,7 +1188,11 @@ export default class SnmpBarPreferences extends ExtensionPreferences {
 
         addConnBtn.connect('clicked', () => {
             const list = loadConnections();
-            const newId = `conn_${list.length + 1}`;
+            // Freie Nummer suchen: Nach dem Löschen einer Verbindung wäre „Anzahl + 1“ evtl. schon vergeben,
+            // und zwei Verbindungen würden sich dieselben Zugangsdaten teilen.
+            let n = list.length + 1;
+            while (list.some(c => c.id === `conn_${n}`)) n++;
+            const newId = `conn_${n}`;
             list.push({
                 id: newId,
                 name: `Gerät ${list.length + 1}`,

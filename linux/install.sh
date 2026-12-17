@@ -54,7 +54,7 @@ remove_extension() {
     fi
 }
 
-# Alle snmpbar-Einträge (SNMP-Communities, ORB-Token, APIVoid-Key) aus dem GNOME-Schlüsselbund löschen.
+# Alle snmpbar-Einträge (SNMP-Communities, SNMPv3-Kennwörter, ORB-Token, APIVoid-Key) aus dem GNOME-Schlüsselbund löschen.
 # Läuft im Terminal – ein Entsperr-Dialog ist hier unkritisch (nie aus der Shell!).
 clear_keyring() {
     if command -v gjs &>/dev/null; then
@@ -132,6 +132,11 @@ do_install() {
     if ! command -v python3 &>/dev/null; then
         print_error "python3 ist nicht installiert. (apt install python3)"
         exit 1
+    fi
+
+    # Nur für SNMPv3 nötig (AES-Verschlüsselung); v1/v2c laufen ohne
+    if ! /usr/bin/python3 -c 'import cryptography' &>/dev/null; then
+        print_info "Hinweis: Für SNMPv3 wird python3-cryptography benötigt. (apt install python3-cryptography)"
     fi
 
     # libsecret (GNOME-Schlüsselbund für Zugangsdaten)

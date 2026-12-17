@@ -1,4 +1,4 @@
-// Zugangsdaten (SNMP-Communities, ORB-Token, APIVoid-Key) im GNOME-Schlüsselbund (libsecret).
+// Zugangsdaten (SNMP-Communities, SNMPv3-Kennwörter, ORB-Token, APIVoid-Key) im GNOME-Schlüsselbund (libsecret).
 //
 // WICHTIG: Aus dem GNOME-Shell-Prozess (extension.js) NIE einen Entsperr-Dialog auslösen –
 // bei gesperrtem Schlüsselbund (z. B. Login per YubiKey/FIDO) stürzt die Shell sonst ab.
@@ -10,6 +10,11 @@ import Gio from 'gi://Gio';
 export const KEY_ORB = 'orb-token';
 export const KEY_APIVOID = 'apivoid-key';
 export const communityKey = connId => `snmp-community:${connId}`;
+export const v3AuthKey = connId => `snmpv3-auth:${connId}`;
+export const v3PrivKey = connId => `snmpv3-priv:${connId}`;
+/** Alle Schlüsselbund-Keys, die zu einer Verbindung gehören. */
+export const connectionKeys = connId => [communityKey(connId), v3AuthKey(connId), v3PrivKey(connId)];
+export const isConnectionKey = key => /^(snmp-community|snmpv3-auth|snmpv3-priv):/.test(key);
 
 const SCHEMA = new Secret.Schema(
     'org.gnome.shell.extensions.snmpbar',
@@ -21,7 +26,16 @@ const LABELS = {
     [KEY_ORB]: 'snmpbar – ORB Cloud API-Token',
     [KEY_APIVOID]: 'snmpbar – APIVoid API-Key',
 };
-const labelFor = key => LABELS[key] ?? `snmpbar – SNMP-Community (${key.replace(/^snmp-community:/, '')})`;
+const CONNECTION_LABELS = {
+    'snmp-community': 'SNMP-Community',
+    'snmpv3-auth': 'SNMPv3-Kennwort Authentifizierung',
+    'snmpv3-priv': 'SNMPv3-Kennwort Verschlüsselung',
+};
+const labelFor = key => {
+    if (LABELS[key]) return LABELS[key];
+    const [kind, ...id] = key.split(':');
+    return `snmpbar – ${CONNECTION_LABELS[kind] ?? kind} (${id.join(':')})`;
+};
 
 Gio._promisify(Secret.Service, 'get', 'get_finish');
 Gio._promisify(Secret.Service.prototype, 'search', 'search_finish');

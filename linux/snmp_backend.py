@@ -3,7 +3,8 @@
 snmp_backend.py - Multi-Connection SNMP-Metrik-Poller & Discovery-Engine für snmpbar.
 Unterstützt:
 - Polling mehrerer Verbindungen (Connections) parallel
-- Discovery via --walk <host> <version> (Community per stdin-JSON)
+- Discovery via --walk <host> <version> (Zugangsdaten per stdin-JSON)
+- SNMPv3 (authPriv) über snmp_v3.py, ohne Rückfall auf v1/v2c
 - 64-Bit High-Capacity Counters & mathematische Aggregation pro Verbindung
 """
 
@@ -17,6 +18,65 @@ import ipaddress
 import urllib.request
 import subprocess
 import shutil
+
+from snmp_v3 import SnmpV3Error, SnmpV3Session
+
+# Versionsnummern wie im SNMP-Paketkopf. Ab v2c gibt es 64-Bit-Zähler.
+SNMP_VERSIONS = {"v1": 0, "v2c": 1, "v3": 3}
+
+NO_READ_ACCESS = "Anmeldung gültig, aber keine Werte für die gewählten Schnittstellen – Schnittstellen neu suchen"
+NO_TABLES = "Anmeldung gültig, aber weder Schnittstellentabelle noch Lancom-Statusbaum lesbar (Leserecht fehlt am Gerät)"
+
+# Lancom mit der eingebauten Lese-Ansicht „Status-Access“ (Statusbaum 1.3.6.1.4.1.2356.11.1):
+# Bytezähler der WAN-Schnittstellen aus Status/WAN/Byte-Transport,
+# Spalte 3 empfangen, Spalte 4 gesendet (Counter32), Zeilenindex = Schnittstellen-Code.
+LANCOM_WAN_BYTES = "1.3.6.1.4.1.2356.11.1.4.1.1"
+LANCOM_INDEX_PREFIX = "lancom-"
+
+def lancom_code(idx):
+    """Schnittstellen-Code aus einem Index der Form 'lancom-<Code>', sonst None (normaler ifIndex)."""
+    s = str(idx)
+    if s.startswith(LANCOM_INDEX_PREFIX) and s[len(LANCOM_INDEX_PREFIX):].isdigit():
+        return int(s[len(LANCOM_INDEX_PREFIX):])
+    return None
+
+def lancom_iface_kind(code):
+    """Art aus dem Code: 0x02xx xDSL, 0x1xxx Mobilfunk, sonst andere (z. B. 0x801: DSL-Kanal eines Ethernet-/Glasfaser-WAN)."""
+    if code & 0xff00 == 0x0200:
+        return "xdsl"
+    if code & 0xf000 == 0x1000:
+        return "mobile"
+    return "other"
+
+def lancom_wan_counters(values):
+    """Zeilen aus einem Walk über LANCOM_WAN_BYTES: [{code, kind, rx, tx, active}] (active: Bytes gezählt)."""
+    rows = {}
+    for oid, val in values.items():
+        if not oid.startswith(LANCOM_WAN_BYTES + "."):
+            continue
+        col, _, idx = oid[len(LANCOM_WAN_BYTES) + 1:].partition(".")
+        if not idx.isdigit():
+            continue
+        row = rows.setdefault(int(idx), [0, 0])
+        n = val if isinstance(val, int) else 0
+        if col == "3":
+            row[0] = n
+        elif col == "4":
+            row[1] = n
+    return [{"code": code, "kind": lancom_iface_kind(code), "rx": rx, "tx": tx, "active": rx > 0 or tx > 0}
+            for code, (rx, tx) in sorted(rows.items())]
+
+def discover_lancom_interfaces(host, community, version):
+    labels = {"xdsl": ("xDSL", "network-wired-symbolic"), "mobile": ("Mobilfunk", "network-cellular-signal-excellent-symbolic"),
+              "other": ("WAN", "network-transmit-receive-symbolic")}
+    result = []
+    for row in lancom_wan_counters(snmp_walk(host, community, LANCOM_WAN_BYTES, version=version, max_reps=200)):
+        label, icon = labels[row["kind"]]
+        name = f"{label} {row['code']}"
+        result.append({"index": f"{LANCOM_INDEX_PREFIX}{row['code']}", "name": name, "descr": "", "alias": "",
+                       "display_name": f"{name} (Lancom Byte-Transport{', mit Verkehr' if row['active'] else ', ohne Verkehr'})",
+                       "is_up": row["active"], "speed_mbps": 0, "suggested_icon": icon})
+    return result
 
 CACHE_FILE = "/dev/shm/snmpbar_state.json"
 REPUTATION_CACHE_FILE = "/dev/shm/snmpbar_reputation_cache.json"
@@ -84,7 +144,7 @@ def decode_oid(data):
         parts.append(str(val))
     return ".".join(parts)
 
-def build_snmp_packet(version, community, pdu_type, req_id, oids):
+def encode_varbinds(oids):
     vb_bytes = b""
     for oid_str in oids:
         oid_raw = encode_oid(oid_str)
@@ -92,7 +152,10 @@ def build_snmp_packet(version, community, pdu_type, req_id, oids):
         null_tlv = bytes([0x05, 0x00])
         varbind = bytes([0x30]) + encode_length(len(oid_tlv) + len(null_tlv)) + oid_tlv + null_tlv
         vb_bytes += varbind
-        
+    return vb_bytes
+
+def build_snmp_packet(version, community, pdu_type, req_id, oids):
+    vb_bytes = encode_varbinds(oids)
     varbind_list = bytes([0x30]) + encode_length(len(vb_bytes)) + vb_bytes
     
     req_id_bytes = struct.pack(">I", req_id)
@@ -125,7 +188,13 @@ def parse_snmp_response(data):
         tag, _, _, off = parse_tlv(seq_val, off)
         tag, _, _, off = parse_tlv(seq_val, off)
         pdu_tag, _, pdu_val, off = parse_tlv(seq_val, off)
-        
+        return parse_pdu(pdu_val)
+    except Exception:
+        return {}
+
+def parse_pdu(pdu_val):
+    """Werte einer Antwort-PDU (für alle Versionen gleich) als {OID: Wert}."""
+    try:
         p_off = 0
         _, _, _, p_off = parse_tlv(pdu_val, p_off)
         _, _, err_status, p_off = parse_tlv(pdu_val, p_off)
@@ -142,6 +211,9 @@ def parse_snmp_response(data):
             oid_tag, _, oid_raw, b_off = parse_tlv(vb, b_off)
             val_tag, _, val_raw, b_off = parse_tlv(vb, b_off)
             
+            # noSuchObject / noSuchInstance / endOfMibView: Wert gibt es nicht bzw. Leserecht fehlt
+            if val_tag in (0x80, 0x81, 0x82):
+                continue
             oid = decode_oid(oid_raw)
             if val_tag == 0x02:
                 val = int.from_bytes(val_raw, 'big', signed=True)
@@ -161,7 +233,18 @@ def parse_snmp_response(data):
     except Exception:
         return {}
 
+def open_credentials(host, version, data):
+    """Zugang für snmp_get_multiple/snmp_walk: Community (v1/v2c) oder SNMPv3-Sitzung. Wirft SnmpV3Error."""
+    if version != 3:
+        return data.get("community", "public")
+    return SnmpV3Session(host, data.get("v3_user", ""), data.get("v3_auth_pass", ""),
+                         data.get("v3_priv_pass", ""), data.get("v3_auth_proto") or "SHA256")
+
 def snmp_get_multiple(host, community, oids, version=1, timeout=2.0):
+    """community: Community-String oder bei version=3 eine SnmpV3Session (Fehler als SnmpV3Error)."""
+    if version == 3:
+        community.timeout = timeout
+        return parse_pdu(community.request(0xa0, encode_varbinds(oids)))
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(timeout)
     req_id = int(time.time() * 1000) & 0x7FFFFFFF
@@ -176,6 +259,8 @@ def snmp_get_multiple(host, community, oids, version=1, timeout=2.0):
         s.close()
 
 def snmp_walk(host, community, root_oid, version=1, max_reps=500, timeout=2.0):
+    if version == 3:
+        return snmp_walk_v3(community, root_oid, max_reps, timeout)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(timeout)
     current_oid = root_oid
@@ -200,6 +285,21 @@ def snmp_walk(host, community, root_oid, version=1, max_reps=500, timeout=2.0):
             break
             
     s.close()
+    return results
+
+def snmp_walk_v3(session, root_oid, max_reps, timeout):
+    session.timeout = timeout
+    root = root_oid.strip(".")
+    current_oid, results = root, {}
+    for _ in range(max_reps):
+        parsed = parse_pdu(session.request(0xa1, encode_varbinds([current_oid])))
+        if not parsed:
+            break
+        next_oid, val = next(iter(parsed.items()))
+        if not next_oid.startswith(root + ".") or next_oid in results:
+            break
+        results[next_oid] = val
+        current_oid = next_oid
     return results
 
 # --- Formatierungs-Funktionen (A: Ultra-kompakt, B: Kompakte IT-Norm, C: Schlankes Vollformat) ---
@@ -992,11 +1092,18 @@ def discover_local_interfaces():
 
 # --- Discovery (SNMP Walk) ---
 
-def discover_interfaces(host, community, version_str="v2c"):
+def discover_interfaces(host, credentials, version_str="v2c"):
     if str(host).lower() in ["localhost", "local", "127.0.0.1"]:
         return {"status": "ok", "host": host, "discovered_interfaces": discover_local_interfaces()}
 
-    version = 1 if version_str == "v2c" else 0
+    version = SNMP_VERSIONS.get(version_str, 1)
+    try:
+        community = open_credentials(host, version, credentials)
+        return _walk_interfaces(host, community, version)
+    except SnmpV3Error as e:
+        return {"status": "error", "host": host, "message": e.message}
+
+def _walk_interfaces(host, community, version):
     descrs = snmp_walk(host, community, "1.3.6.1.2.1.2.2.1.2", version=version)
     names = snmp_walk(host, community, "1.3.6.1.2.1.31.1.1.1.1", version=version)
     aliases = snmp_walk(host, community, "1.3.6.1.2.1.31.1.1.1.18", version=version)
@@ -1004,6 +1111,14 @@ def discover_interfaces(host, community, version_str="v2c"):
     admin_status = snmp_walk(host, community, "1.3.6.1.2.1.2.2.1.7", version=version)
     speeds = snmp_walk(host, community, "1.3.6.1.2.1.2.2.1.5", version=version)
     
+    if not descrs:
+        # Kein Leserecht auf die Standard-Schnittstellentabelle (Lancom mit „Status-Access“): Statusbaum nehmen.
+        lancom = discover_lancom_interfaces(host, community, version)
+        if lancom:
+            return {"status": "ok", "host": host, "discovered_interfaces": lancom}
+        if version == 3:
+            return {"status": "error", "host": host, "message": NO_TABLES}
+
     ifaces = {}
     for oid, descr in descrs.items():
         idx = int(oid.split('.')[-1])
@@ -1082,9 +1197,8 @@ def poll_connections(connections, enable_reputation=True, apivoid_key="", orb_to
         conn_name = conn.get("name", "Gateway")
         agg_name = conn.get("aggregated_name", "Load-Balancer Gesamt")
         host = conn.get("host", "192.0.2.1")
-        community = conn.get("community", "public")
-        version_str = conn.get("version", "v2c")
-        version = 1 if version_str == "v2c" else 0
+        version = SNMP_VERSIONS.get(conn.get("version", "v2c"), 1)
+        conn_error = ""
         ifaces = conn.get("interfaces", [])
         
         is_local = str(host).lower() in ["localhost", "local", "127.0.0.1"] or conn.get("is_local") or conn.get("type") == "local"
@@ -1201,7 +1315,12 @@ def poll_connections(connections, enable_reputation=True, apivoid_key="", orb_to
             oids_to_query = ["1.3.6.1.2.1.1.3.0"]
             for iface in ifaces:
                 idx = iface["index"]
-                if version == 1:
+                code = lancom_code(idx)
+                if code is not None:
+                    oids_to_query.append(f"{LANCOM_WAN_BYTES}.3.{code}")
+                    oids_to_query.append(f"{LANCOM_WAN_BYTES}.4.{code}")
+                    continue
+                if version >= 1:
                     oids_to_query.append(f"1.3.6.1.2.1.31.1.1.1.6.{idx}")
                     oids_to_query.append(f"1.3.6.1.2.1.31.1.1.1.10.{idx}")
                 else:
@@ -1216,7 +1335,14 @@ def poll_connections(connections, enable_reputation=True, apivoid_key="", orb_to
                 oids_to_query.append(f"1.3.6.1.2.1.31.1.1.1.1.{idx}")
                 oids_to_query.append(f"1.3.6.1.2.1.2.2.1.2.{idx}")
                 
-            snmp_data = snmp_get_multiple(host, community, oids_to_query, version=version)
+            snmp_data, community = {}, None
+            try:
+                community = open_credentials(host, version, conn)
+                snmp_data = snmp_get_multiple(host, community, oids_to_query, version=version)
+                if version == 3 and not snmp_data:
+                    conn_error = NO_READ_ACCESS
+            except SnmpV3Error as e:
+                conn_error = e.message
             is_online = bool(snmp_data)
 
             uptime_ticks = snmp_data.get("1.3.6.1.2.1.1.3.0")
@@ -1226,12 +1352,18 @@ def poll_connections(connections, enable_reputation=True, apivoid_key="", orb_to
             lancom_peers = {}
             if is_online:
                 lancom_peers = fetch_lancom_peer_details(host, community, version=version)
+            if isinstance(community, SnmpV3Session):
+                community.close()
             used_peers = set()
         
             for iface in ifaces:
                 idx = iface["index"]
                 cache_key = f"{conn_id}:{idx}"
-                if version == 1:
+                code = lancom_code(idx)
+                if code is not None:
+                    in_oid = f"{LANCOM_WAN_BYTES}.3.{code}"
+                    out_oid = f"{LANCOM_WAN_BYTES}.4.{code}"
+                elif version >= 1:
                     in_oid = f"1.3.6.1.2.1.31.1.1.1.6.{idx}"
                     out_oid = f"1.3.6.1.2.1.31.1.1.1.10.{idx}"
                 else:
@@ -1255,7 +1387,7 @@ def poll_connections(connections, enable_reputation=True, apivoid_key="", orb_to
                     if 0.5 <= dt <= 60.0 and cache_key in prev_state.get("counters", {}):
                         prev_in = prev_state["counters"][cache_key]["in"]
                         prev_out = prev_state["counters"][cache_key]["out"]
-                        mask = 0xFFFFFFFFFFFFFFFF if version == 1 else 0xFFFFFFFF
+                        mask = 0xFFFFFFFFFFFFFFFF if version >= 1 and code is None else 0xFFFFFFFF
                         d_in = (in_raw - prev_in) & mask
                         d_out = (out_raw - prev_out) & mask
                         rx_bytes_sec = d_in / dt
@@ -1303,7 +1435,9 @@ def poll_connections(connections, enable_reputation=True, apivoid_key="", orb_to
                 # 2. Reales Datenaufkommen (rx_bps > 50 oder tx_bps > 50) -> Online (z.B. WAN-Bridges wie XDSL-1)
                 # 3. Wenn ein zugeordneter aktiver Lancom-Peer mit echter Uptime/IP vorliegt -> Online
                 has_active_peer = bool(matched_peer and (matched_peer.get("uptime") or matched_peer.get("ip")))
-                is_up = (oper_raw == 1) or (rx_bps > 50 or tx_bps > 50) or has_active_peer
+                # 4. Lancom-Statusbaum: Zeile hat Bytes gezählt (dort gibt es keinen ifOperStatus)
+                lancom_active = code is not None and bool(in_raw or out_raw)
+                is_up = (oper_raw == 1) or (rx_bps > 50 or tx_bps > 50) or has_active_peer or lancom_active
 
                 ext_ip = ""
                 is_cgnat = False
@@ -1427,6 +1561,7 @@ def poll_connections(connections, enable_reputation=True, apivoid_key="", orb_to
             "orb_name": orb_name,
             "orb": conn_orb,
             "is_online": is_online,
+            "error": conn_error,
             "uptime_ticks": uptime_ticks,
             "uptime_str": uptime_str,
             "uptime_formatted": f"Online seit {uptime_str}" if uptime_str else "",
@@ -1494,11 +1629,11 @@ if __name__ == "__main__":
         print(json.dumps(result, indent=2))
     elif len(sys.argv) > 1 and sys.argv[1] == "--walk":
         # Zugangsdaten kommen ausschliesslich per stdin (JSON), nie per argv (sichtbar in ps).
-        # Aufruf: --walk <host> <version>   stdin: {"community": "..."}
+        # Aufruf: --walk <host> <version>   stdin: {"community": "..."} bzw. für v3
+        # {"v3_user": "...", "v3_auth_proto": "SHA256", "v3_auth_pass": "...", "v3_priv_pass": "..."}
         host = sys.argv[2] if len(sys.argv) > 2 else "192.0.2.1"
         ver = sys.argv[3] if len(sys.argv) > 3 else "v2c"
-        comm = _read_stdin_secrets().get("community", "public")
-        result = discover_interfaces(host, comm, ver)
+        result = discover_interfaces(host, _read_stdin_secrets(), ver)
         print(json.dumps(result, indent=2))
     elif len(sys.argv) > 1 and sys.argv[1] == "--list-orbs":
         # stdin: {"orb_token": "..."}
@@ -1513,7 +1648,7 @@ if __name__ == "__main__":
         print(json.dumps(result, indent=2))
     elif len(sys.argv) > 1 and sys.argv[1] == "--connections":
         # Aufruf: --connections <enable_rep> <timespan>
-        # stdin: {"connections": [{..., "community": "..."}], "apivoid_key": "...", "orb_token": "..."}
+        # stdin: {"connections": [{..., "community": "..." bzw. v3_*}], "apivoid_key": "...", "orb_token": "..."}
         enable_rep_str = sys.argv[2] if len(sys.argv) > 2 else "true"
         orb_timespan = sys.argv[3] if len(sys.argv) > 3 else "24h"
         payload = _read_stdin_secrets()
