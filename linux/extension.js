@@ -842,6 +842,7 @@ export default class SnmpBarExtension extends Extension {
     _buildIndicator() {
         this._indicator = new PanelMenu.Button(0.0, this.metadata.name, false);
         this._indicator.menu.connect('open-state-changed', (menu, isOpen) => {
+            if (isOpen) this._cardsScrollValue = 0;   // frisch geöffnet: Karten von oben zeigen
             if (!isOpen) {
                 this._hideHoverSidecar(true);
             }
@@ -1683,6 +1684,44 @@ export default class SnmpBarExtension extends Extension {
         const menu = this._indicator.menu;
         menu.removeAll();
 
+        // Gerätekarten in einem Scrollbereich, die Aktionen darunter bleiben fest stehen und damit erreichbar,
+        // auch wenn die Karten höher sind als der Bildschirm.
+        const cardsSection = new PopupMenu.PopupMenuSection();
+        const cardsScroll = new St.ScrollView({
+            hscrollbar_policy: St.PolicyType.NEVER,
+            vscrollbar_policy: St.PolicyType.AUTOMATIC,
+            overlay_scrollbars: true,
+            x_expand: true,
+        });
+        let cardsMaxHeight = 600;
+        try {
+            const workArea = Main.layoutManager.getWorkAreaForMonitor(Main.layoutManager.primaryIndex);
+            const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor || 1;
+            // Platz für Trenner, Aktionszeilen und Menürand freihalten
+            cardsMaxHeight = Math.max(240, Math.floor(workArea.height / scale) - 230);
+        } catch (e) {}
+        cardsScroll.style = `max-height: ${cardsMaxHeight}px;`;
+        if (cardsScroll.set_child) cardsScroll.set_child(cardsSection.actor);
+        else cardsScroll.add_actor(cardsSection.actor);
+        const cardsWrapper = new PopupMenu.PopupMenuSection();
+        cardsWrapper.actor.add_child(cardsScroll);
+        menu.addMenuItem(cardsWrapper);
+
+        // Scrollposition über den Neuaufbau hinweg halten (das Menü wird bei neuen Daten neu gebaut)
+        const cardsAdj = cardsScroll.vadjustment ?? cardsScroll.vscroll?.adjustment;
+        if (cardsAdj) {
+            const wanted = this._cardsScrollValue || 0;
+            let restoring = wanted > 0;
+            cardsAdj.connect('changed', () => {
+                if (!restoring || cardsAdj.upper - cardsAdj.page_size <= 0) return;
+                restoring = false;
+                cardsAdj.value = Math.min(wanted, cardsAdj.upper - cardsAdj.page_size);
+            });
+            cardsAdj.connect('notify::value', () => {
+                if (!restoring) this._cardsScrollValue = cardsAdj.value;
+            });
+        }
+
         const isDarkMode = (this._interfaceSettings && this._interfaceSettings.get_string('color-scheme') === 'prefer-dark');
 
         let textColor, graphDownColor, graphUpColor, graphBgColor, cardBorderColor, cardBgColor;
@@ -2231,7 +2270,7 @@ export default class SnmpBarExtension extends Extension {
 
             cardBox.add_child(ifacesContainer);
             cardItem.add_child(cardBox);
-            menu.addMenuItem(cardItem);
+            cardsSection.addMenuItem(cardItem);
         });
 
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
