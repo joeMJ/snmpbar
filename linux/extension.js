@@ -418,6 +418,7 @@ export default class SnmpBarExtension extends Extension {
         try {
             this._interfaceSettings = new Gio.Settings({ schema_id: 'org.gnome.desktop.interface' });
             this._interfaceSettingsChangedId = this._interfaceSettings.connect('changed::color-scheme', () => {
+                this._menuEpoch = (this._menuEpoch || 0) + 1;
                 this._updateColors();
             });
         } catch (e) {
@@ -433,6 +434,8 @@ export default class SnmpBarExtension extends Extension {
                 this._refreshSecrets();
                 return;
             }
+            // Jede Einstellung kann den Aufbau des Menüs ändern
+            this._menuEpoch = (this._menuEpoch || 0) + 1;
             if (key === 'panel-position') {
                 this._repositionIndicator();
             } else if (key.includes('color')) {
@@ -509,6 +512,11 @@ export default class SnmpBarExtension extends Extension {
         this._orbSpeedResults = null;
         this._speedtestHistory = null;
         this._speedtestMenuItem = null;
+        this._menuSignature = null;
+        this._liveUpdaters = null;
+        this._cardsAdj = null;
+        this._sidecarSource = null;
+        this._menuDirty = false;
         this._orbTestingSensors = null;
         this._settings = null;
         console.log(`[snmpbar] Extension ${this.uuid} deaktiviert.`);
@@ -585,6 +593,7 @@ export default class SnmpBarExtension extends Extension {
     _runSpeedtest() {
         if (this._isSpeedtesting) return;
         this._isSpeedtesting = true;
+        this._menuSignature = null;   // Menüeintrag wird gleich direkt geändert
         if (this._speedtestMenuItem) {
             this._speedtestMenuItem.label.set_text('Speedtest läuft... (~15-20s)');
             if (typeof this._speedtestMenuItem.setIcon === 'function') {
@@ -842,7 +851,11 @@ export default class SnmpBarExtension extends Extension {
     _buildIndicator() {
         this._indicator = new PanelMenu.Button(0.0, this.metadata.name, false);
         this._indicator.menu.connect('open-state-changed', (menu, isOpen) => {
-            if (isOpen) this._cardsScrollValue = 0;   // frisch geöffnet: Karten von oben zeigen
+            if (isOpen) {
+                this._cardsScrollValue = 0;   // frisch geöffnet: Karten von oben zeigen
+                if (this._cardsAdj) this._cardsAdj.value = 0;
+                if (this._menuDirty) this._refreshMenu(this._lastData);
+            }
             if (!isOpen) {
                 this._hideHoverSidecar(true);
             }
@@ -1087,6 +1100,25 @@ export default class SnmpBarExtension extends Extension {
         return this._hoverSidecar;
     }
 
+    _refreshHoverSidecar() {
+        const src = this._sidecarSource;
+        if (!src || !this._hoverSidecar?.visible) return;
+        const conn = this._lastData?.connections?.find(c => c.id === src.connId);
+        if (!conn) return;
+        const iface = src.ifaceIndex === undefined
+            ? null
+            : conn.interfaces?.find(i => i.index === src.ifaceIndex);
+        const dark = src.isDarkMode;
+        const color = (dir, fallback) => {
+            const light = this._getStr(`dropdown-graph-color-${dir}`, fallback);
+            return dark ? this._getStr(`dropdown-dark-graph-color-${dir}`, light) : light;
+        };
+        this._hoverSidecar.destroy_all_children();
+        this._populateSidecar(this._hoverSidecar, conn, iface, src.hist, dark,
+            this._getStr('unit-display', 'both'), this._getStr('bar-unit-format', 'compact'),
+            color('download', '#3584e4'), color('upload', '#33d17a'));
+    }
+
     _hideHoverSidecar(immediate = false) {
         if (this._sidecarHideTimeout) {
             GLib.source_remove(this._sidecarHideTimeout);
@@ -1120,6 +1152,8 @@ export default class SnmpBarExtension extends Extension {
 
         const sidecar = this._getHoverSidecar();
         sidecar.destroy_all_children();
+        // Merken, womit es gefüllt wurde, damit es bei neuen Messwerten mitläuft
+        this._sidecarSource = {connId: conn.id, ifaceIndex: iface?.index, hist, isDarkMode};
 
         const unitMode = this._getStr('unit-display', 'both');
         const unitFmt = this._getStr('bar-unit-format', 'compact');
@@ -1678,8 +1712,69 @@ export default class SnmpBarExtension extends Extension {
         sidecar.add_child(ulBox);
     }
 
+    // Das Menü wird nur gebaut, wenn es offen (oder noch leer) ist. Ein Neuaufbau bei jeder Abfrage
+    // lässt den Speicher der Shell wachsen. Ein leeres Menü darf nicht bleiben: GNOME öffnet es nicht.
     _buildMenu(data) {
         this._lastData = data;
+        const menu = this._indicator.menu;
+        if (!menu.isOpen && !menu.isEmpty()) {
+            this._menuDirty = true;
+            return;
+        }
+        this._refreshMenu(data);
+    }
+
+    // Gleicher Aufbau: nur Werte an Ort und Stelle ändern (kein Flackern, keine neuen Objekte).
+    // Neu gebaut wird nur, wenn sich Aufbau oder Einstellungen ändern.
+    _refreshMenu(data) {
+        this._menuDirty = false;
+        if (this._menuSignature && this._menuSignature === this._menuStructure(data)) {
+            try {
+                this._liveUpdaters.forEach(update => update(data));
+                this._refreshHoverSidecar();
+                return;
+            } catch (e) {
+                console.warn(`[snmpbar] Menü wird neu gebaut: ${e}`);
+            }
+        }
+        this._renderMenu(data);
+    }
+
+    // Alles, was den Aufbau des Menüs bestimmt – nicht die laufenden Messwerte
+    _menuStructure(data) {
+        const connections = data?.connections ?? [];
+        return JSON.stringify([
+            this._menuEpoch || 0,
+            !!this._isSpeedtesting,
+            this._speedtestResult?.status === 'ok',
+            this._updateStatus?.updateAvailable ? this._updateStatus.remoteVersionName : '',
+            !!(this._secretsLocked && this._secretsMissing),
+            connections.map(c => {
+                const sensorKey = c.id || (c.orb && (c.orb.orb_id || c.orb.name)) || c.orb_name;
+                return [
+                    c.id, c.name, c.host, !!c.is_local, !!c.uptime_formatted, !!c.error,
+                    c.aggregated_name, c.show_aggregated, c.orb_name, !!c.orb, c.orb?.score != null,
+                    !!this._orbTestingSensors?.has(sensorKey),
+                    this._getOrbSpeedResult(c)?.download_mbps != null,
+                    (c.interfaces || []).map(i => [
+                        i.index, i.name, i.icon, i.show_graph, !!i.has_threat, !!(i.is_up && i.uptime_str),
+                    ]),
+                ];
+            }),
+        ]);
+    }
+
+    _speedtestText(st) {
+        const meta = [st.ping_ms ? `${st.ping_ms} ms` : '', this._formatTimeAgo(st.timestamp)].filter(Boolean);
+        const suffix = meta.length > 0 ? ` (${meta.join(' · ')})` : '';
+        return `↓ ${st.download_mbps} Mbit · ↑ ${st.upload_mbps} Mbit${suffix}`;
+    }
+
+    _renderMenu(data) {
+        this._menuDirty = false;
+        this._menuSignature = null;
+        this._liveUpdaters = [];
+        const live = update => this._liveUpdaters.push(update);
         this._hideHoverSidecar(true);
         const menu = this._indicator.menu;
         menu.removeAll();
@@ -1709,6 +1804,7 @@ export default class SnmpBarExtension extends Extension {
 
         // Scrollposition über den Neuaufbau hinweg halten (das Menü wird bei neuen Daten neu gebaut)
         const cardsAdj = cardsScroll.vadjustment ?? cardsScroll.vscroll?.adjustment;
+        this._cardsAdj = cardsAdj ?? null;
         if (cardsAdj) {
             const wanted = this._cardsScrollValue || 0;
             let restoring = wanted > 0;
@@ -1788,6 +1884,9 @@ export default class SnmpBarExtension extends Extension {
             }];
 
         connections.forEach((conn, cIdx) => {
+            // Klick-/Hover-Handler und Aktualisierungen brauchen immer den neuesten Stand
+            const connOf = d => d?.connections?.[cIdx] ?? conn;
+            const curConn = () => connOf(this._lastData);
             const cardItem = new PopupMenu.PopupBaseMenuItem({
                 reactive: false,
                 can_focus: false,
@@ -1839,6 +1938,7 @@ export default class SnmpBarExtension extends Extension {
                 uptimeRow.add_child(uptimeIcon);
                 uptimeRow.add_child(uptimeLabel);
                 cardBox.add_child(uptimeRow);
+                live(d => { uptimeLabel.text = connOf(d).uptime_formatted; });
             } else {
                 titleRow.style = (titleRow.style || '') + ' margin-bottom: 6px;';
             }
@@ -1855,10 +1955,12 @@ export default class SnmpBarExtension extends Extension {
                     icon_size: 12,
                     style: `margin-right: 5px; color: ${errorColor};`,
                 }));
-                errorRow.add_child(new St.Label({
+                const errorLabel = new St.Label({
                     text: conn.error,
                     style: `color: ${errorColor}; font-size: 11px; font-weight: 600;`,
-                }));
+                });
+                errorRow.add_child(errorLabel);
+                live(d => { errorLabel.text = connOf(d).error; });
                 cardBox.add_child(errorRow);
             }
 
@@ -1897,16 +1999,11 @@ export default class SnmpBarExtension extends Extension {
                         icon_size: 12,
                         style: `margin-right: 5px; color: ${textColor}; opacity: 0.7;`,
                     });
-                    const timeAgo = this._formatTimeAgo(st.timestamp);
-                    const pingText = st.ping_ms ? `${st.ping_ms} ms` : '';
-                    const metaParts = [];
-                    if (pingText) metaParts.push(pingText);
-                    if (timeAgo) metaParts.push(timeAgo);
-                    const metaStr = metaParts.length > 0 ? ` (${metaParts.join(' · ')})` : '';
                     const stLabel = new St.Label({
-                        text: `Speedtest: ↓ ${st.download_mbps} Mbit · ↑ ${st.upload_mbps} Mbit${metaStr}`,
+                        text: `Speedtest: ${this._speedtestText(st)}`,
                         style: `color: ${textColor}; font-size: 11px; opacity: 0.85; font-weight: 500;`,
                     });
+                    live(() => { stLabel.text = `Speedtest: ${this._speedtestText(this._speedtestResult)}`; });
                     stRow.add_child(stIcon);
                     stRow.add_child(stLabel);
 
@@ -1959,23 +2056,18 @@ export default class SnmpBarExtension extends Extension {
                         icon_size: 12,
                         style: `margin-right: 5px; color: ${textColor}; opacity: 0.7;`,
                     });
-                    const timeAgo = this._formatTimeAgo(orbSt.timestamp);
-                    const pingText = orbSt.ping_ms ? `${orbSt.ping_ms} ms` : '';
-                    const metaParts = [];
-                    if (pingText) metaParts.push(pingText);
-                    if (timeAgo) metaParts.push(timeAgo);
-                    const metaStr = metaParts.length > 0 ? ` (${metaParts.join(' · ')})` : '';
                     const orbStLabel = new St.Label({
-                        text: `Orbspeed: ↓ ${orbSt.download_mbps} Mbit · ↑ ${orbSt.upload_mbps} Mbit${metaStr}`,
+                        text: `Orbspeed: ${this._speedtestText(orbSt)}`,
                         style: `color: ${textColor}; font-size: 11px; opacity: 0.85; font-weight: 500;`,
                     });
+                    live(d => { orbStLabel.text = `Orbspeed: ${this._speedtestText(this._getOrbSpeedResult(connOf(d)))}`; });
                     orbStRow.add_child(orbStIcon);
                     orbStRow.add_child(orbStLabel);
 
                     orbStRow.connect('enter-event', () => { orbStRow.opacity = 200; });
                     orbStRow.connect('leave-event', () => { orbStRow.opacity = 255; });
                     orbStRow.connect('button-press-event', () => {
-                        this._triggerOrbSpeedtest(conn);
+                        this._triggerOrbSpeedtest(curConn());
                         return Clutter.EVENT_STOP;
                     });
 
@@ -1996,23 +2088,23 @@ export default class SnmpBarExtension extends Extension {
                 });
 
                 // Gesamt-Score Pill (exakt bündig zur optischen Außenkante der Icons darüber)
-                const scoreVal = typeof orb.score === 'number' ? orb.score : parseInt(orb.score, 10);
-                const scoreText = !isNaN(scoreVal) ? String(scoreVal) : '--';
-                let scoreBg = isDarkMode ? 'rgba(51, 209, 122, 0.2)' : 'rgba(38, 162, 105, 0.15)';
-                let scoreColor = isDarkMode ? '#33d17a' : '#26a269';
-                if (!isNaN(scoreVal)) {
-                    if (scoreVal < 70) {
-                        scoreBg = isDarkMode ? 'rgba(246, 97, 81, 0.2)' : 'rgba(192, 28, 40, 0.15)';
-                        scoreColor = isDarkMode ? '#f66151' : '#c01c28';
-                    } else if (scoreVal < 85) {
-                        scoreBg = isDarkMode ? 'rgba(248, 228, 92, 0.2)' : 'rgba(198, 120, 0, 0.15)';
-                        scoreColor = isDarkMode ? '#f8e45c' : '#b36b00';
+                const scoreLook = o => {
+                    const val = typeof o.score === 'number' ? o.score : parseInt(o.score, 10);
+                    let bg = isDarkMode ? 'rgba(51, 209, 122, 0.2)' : 'rgba(38, 162, 105, 0.15)';
+                    let fg = isDarkMode ? '#33d17a' : '#26a269';
+                    if (val < 70) {
+                        bg = isDarkMode ? 'rgba(246, 97, 81, 0.2)' : 'rgba(192, 28, 40, 0.15)';
+                        fg = isDarkMode ? '#f66151' : '#c01c28';
+                    } else if (val < 85) {
+                        bg = isDarkMode ? 'rgba(248, 228, 92, 0.2)' : 'rgba(198, 120, 0, 0.15)';
+                        fg = isDarkMode ? '#f8e45c' : '#b36b00';
                     }
-                }
-                const scoreBadge = new St.Label({
-                    text: scoreText,
-                    style: `background-color: ${scoreBg}; color: ${scoreColor}; font-weight: bold; font-size: 10px; border-radius: 4px; padding: 1px 4px; margin-right: 8px;`,
-                });
+                    return {
+                        text: !isNaN(val) ? String(val) : '--',
+                        style: `background-color: ${bg}; color: ${fg}; font-weight: bold; font-size: 10px; border-radius: 4px; padding: 1px 4px; margin-right: 8px;`,
+                    };
+                };
+                const scoreBadge = new St.Label(scoreLook(orb));
                 orbRow.add_child(scoreBadge);
 
                 // 1. Thunderbolt (Responsiveness)
@@ -2068,11 +2160,21 @@ export default class SnmpBarExtension extends Extension {
                 orbRow.add_child(spdIcon);
                 orbRow.add_child(spdLbl);
 
+                live(d => {
+                    const o = connOf(d).orb;
+                    const look = scoreLook(o);
+                    scoreBadge.text = look.text;
+                    scoreBadge.style = look.style;
+                    respLbl.text = `${o.responsiveness ?? '--'} Responsiveness`;
+                    relLbl.text = `${o.reliability ?? '--'} Zuverlässigkeit`;
+                    spdLbl.text = `${o.speed ?? '--'} Speed`;
+                });
+
                 // Hover-Effekt und Klick-Ausführung für Speedtest
                 orbRow.connect('enter-event', () => { orbRow.opacity = 200; });
                 orbRow.connect('leave-event', () => { orbRow.opacity = 255; });
                 orbRow.connect('button-press-event', () => {
-                    this._triggerOrbSpeedtest(conn);
+                    this._triggerOrbSpeedtest(curConn());
                     return Clutter.EVENT_STOP;
                 });
 
@@ -2108,13 +2210,14 @@ export default class SnmpBarExtension extends Extension {
                     totalGraph.setColors(graphDownColor, graphUpColor, graphBgColor);
                     totalGraph.setHoverDimColor(hoverDimHex);
                     totalGraph.setHistory(totalHist.rx, totalHist.tx);
+                    live(() => totalGraph.setHistory(totalHist.rx, totalHist.tx));
                     totalGraph.reactive = true;
                     totalGraph.track_hover = true;
 
                     if (showHoverPopout) {
                         totalGraph.connect('enter-event', () => {
                             totalGraph.setHovered(true);
-                            this._showHoverSidecar(conn, null, totalGraph, totalHist, isDarkMode);
+                            this._showHoverSidecar(curConn(), null, totalGraph, totalHist, isDarkMode);
                             return Clutter.EVENT_PROPAGATE;
                         });
                         totalGraph.connect('leave-event', () => {
@@ -2125,8 +2228,8 @@ export default class SnmpBarExtension extends Extension {
                     }
 
                     totalGraph.connect('button-press-event', () => {
-                        const activeIface = (conn.interfaces || []).find(i => i.is_up && i.external_ip);
-                        const ipToCopy = activeIface ? activeIface.external_ip : (conn.host || null);
+                        const activeIface = (curConn().interfaces || []).find(i => i.is_up && i.external_ip);
+                        const ipToCopy = activeIface ? activeIface.external_ip : (curConn().host || null);
                         if (ipToCopy) {
                             this._copyToClipboard(ipToCopy, 'IP kopiert');
                         } else {
@@ -2147,6 +2250,7 @@ export default class SnmpBarExtension extends Extension {
                     style: styleNormal,
                 });
                 lbContainer.add_child(lbRatesLabel);
+                live(d => { lbRatesLabel.text = this._formatText(connOf(d).total, unitMode, unitFmt).combined; });
 
                 cardBox.add_child(lbContainer);
             }
@@ -2169,7 +2273,9 @@ export default class SnmpBarExtension extends Extension {
                     style: styleNormal,
                 }));
             } else {
-                ifaces.forEach((iface) => {
+                ifaces.forEach((iface, iIdx) => {
+                    const ifaceOf = d => connOf(d).interfaces?.[iIdx] ?? iface;
+                    const curIface = () => ifaceOf(this._lastData);
                     const ifaceKey = `${conn.id || 'conn_1'}:${iface.index}`;
                     const ifaceHist = this._getOrCreateHistory(ifaceKey);
 
@@ -2189,12 +2295,20 @@ export default class SnmpBarExtension extends Extension {
                         text: `${iface.name} `,
                         style: `font-weight: 600; color: ${textColor}; font-size: 12px;`,
                     });
-                    const statusColor = iface.is_up
-                        ? (isDarkMode ? '#33d17a' : '#26a269')
-                        : (isDarkMode ? '#f66151' : '#c01c28');
-                    const statusLabel = new St.Label({
-                        text: iface.is_up ? '{Online}' : '{Offline}',
-                        style: `font-weight: bold; color: ${statusColor}; font-size: 11px;`,
+                    const statusLook = i => {
+                        const color = i.is_up
+                            ? (isDarkMode ? '#33d17a' : '#26a269')
+                            : (isDarkMode ? '#f66151' : '#c01c28');
+                        return {
+                            text: i.is_up ? '{Online}' : '{Offline}',
+                            style: `font-weight: bold; color: ${color}; font-size: 11px;`,
+                        };
+                    };
+                    const statusLabel = new St.Label(statusLook(iface));
+                    live(d => {
+                        const look = statusLook(ifaceOf(d));
+                        statusLabel.text = look.text;
+                        statusLabel.style = look.style;
                     });
                     topRow.add_child(icon);
                     topRow.add_child(nameLabel);
@@ -2215,6 +2329,7 @@ export default class SnmpBarExtension extends Extension {
                             style: `color: ${textColor}; font-size: 11px; opacity: 0.75; margin-left: 4px;`,
                         });
                         topRow.add_child(ifaceUptimeLabel);
+                        live(d => { ifaceUptimeLabel.text = ` (${ifaceOf(d).uptime_str})`; });
                     }
 
                     singleIfaceBox.add_child(topRow);
@@ -2225,13 +2340,14 @@ export default class SnmpBarExtension extends Extension {
                         ifaceGraph.setColors(graphDownColor, graphUpColor, graphBgColor);
                         ifaceGraph.setHoverDimColor(hoverDimHex);
                         ifaceGraph.setHistory(ifaceHist.rx, ifaceHist.tx);
+                        live(() => ifaceGraph.setHistory(ifaceHist.rx, ifaceHist.tx));
                         ifaceGraph.reactive = true;
                         ifaceGraph.track_hover = true;
 
                         if (showHoverPopout) {
                             ifaceGraph.connect('enter-event', () => {
                                 ifaceGraph.setHovered(true);
-                                this._showHoverSidecar(conn, iface, ifaceGraph, ifaceHist, isDarkMode);
+                                this._showHoverSidecar(curConn(), curIface(), ifaceGraph, ifaceHist, isDarkMode);
                                 return Clutter.EVENT_PROPAGATE;
                             });
                             ifaceGraph.connect('leave-event', () => {
@@ -2242,7 +2358,8 @@ export default class SnmpBarExtension extends Extension {
                         }
 
                         ifaceGraph.connect('button-press-event', () => {
-                            const ipToCopy = iface.external_ip || (iface.ip_type === 'Lokal' ? iface.index : null);
+                            const i = curIface();
+                            const ipToCopy = i.external_ip || (i.ip_type === 'Lokal' ? i.index : null);
                             if (ipToCopy) {
                                 this._copyToClipboard(ipToCopy, 'IP kopiert');
                             } else {
@@ -2263,6 +2380,7 @@ export default class SnmpBarExtension extends Extension {
                         style: styleNormal,
                     });
                     singleIfaceBox.add_child(ifaceRatesLabel);
+                    live(d => { ifaceRatesLabel.text = this._formatText(ifaceOf(d), unitMode, unitFmt).combined; });
 
                     ifacesContainer.add_child(singleIfaceBox);
                 });
@@ -2308,6 +2426,7 @@ export default class SnmpBarExtension extends Extension {
         const prefsItem = new PopupMenu.PopupImageMenuItem('Einstellungen...', 'preferences-system-symbolic');
         prefsItem.connect('activate', () => this.openPreferences());
         menu.addMenuItem(prefsItem);
+        this._menuSignature = this._menuStructure(data);
     }
 
     _schedulePoll(delaySeconds = 3) {

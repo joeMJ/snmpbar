@@ -10,8 +10,8 @@
     "49",
     "50"
   ],
-  "version": 3,
-  "version-name": "1.2",
+  "version": 4,
+  "version-name": "1.3",
   "url": "https://github.com/joeMJ/snmpbar",
   "settings-schema": "org.gnome.shell.extensions.snmpbar"
 }
