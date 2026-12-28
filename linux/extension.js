@@ -1113,10 +1113,32 @@ export default class SnmpBarExtension extends Extension {
             const light = this._getStr(`dropdown-graph-color-${dir}`, fallback);
             return dark ? this._getStr(`dropdown-dark-graph-color-${dir}`, light) : light;
         };
-        this._hoverSidecar.destroy_all_children();
-        this._populateSidecar(this._hoverSidecar, conn, iface, src.hist, dark,
+        const fill = box => this._populateSidecar(box, conn, iface, src.hist, dark,
             this._getStr('unit-display', 'both'), this._getStr('bar-unit-format', 'compact'),
             color('download', '#3584e4'), color('upload', '#33d17a'));
+        const fresh = new St.BoxLayout({ vertical: true });
+        fill(fresh);
+        if (!this._syncActor(this._hoverSidecar, fresh)) {
+            // Aufbau des Flyovers hat sich geändert: neu füllen
+            this._hoverSidecar.destroy_all_children();
+            fill(this._hoverSidecar);
+        }
+        fresh.destroy();
+    }
+
+    // Überträgt Texte, Stile, Symbole und Graphdaten; false, wenn der Aufbau abweicht
+    _syncActor(shown, fresh) {
+        const a = shown.get_children(), b = fresh.get_children();
+        if (shown.constructor !== fresh.constructor || a.length !== b.length) return false;
+        for (const key of ['text', 'icon_name', 'style']) {
+            if (key in fresh && shown[key] !== fresh[key]) shown[key] = fresh[key];
+        }
+        if (fresh._history && JSON.stringify([shown._history, shown._color]) !== JSON.stringify([fresh._history, fresh._color])) {
+            shown._history = fresh._history;
+            shown._color = fresh._color;
+            shown.queue_repaint();
+        }
+        return a.every((child, i) => this._syncActor(child, b[i]));
     }
 
     _hideHoverSidecar(immediate = false) {
@@ -1752,12 +1774,12 @@ export default class SnmpBarExtension extends Extension {
             connections.map(c => {
                 const sensorKey = c.id || (c.orb && (c.orb.orb_id || c.orb.name)) || c.orb_name;
                 return [
-                    c.id, c.name, c.host, !!c.is_local, !!c.uptime_formatted, !!c.error,
+                    c.id, c.name, c.host, !!c.is_local,
                     c.aggregated_name, c.show_aggregated, c.orb_name, !!c.orb, c.orb?.score != null,
                     !!this._orbTestingSensors?.has(sensorKey),
                     this._getOrbSpeedResult(c)?.download_mbps != null,
                     (c.interfaces || []).map(i => [
-                        i.index, i.name, i.icon, i.show_graph, !!i.has_threat, !!(i.is_up && i.uptime_str),
+                        i.index, i.name, i.icon, i.show_graph,
                     ]),
                 ];
             }),
@@ -1920,7 +1942,7 @@ export default class SnmpBarExtension extends Extension {
             titleRow.add_child(headerLabel);
             cardBox.add_child(titleRow);
 
-            if (showUptime && conn.uptime_formatted) {
+            if (showUptime) {
                 const uptimeRow = new St.BoxLayout({
                     vertical: false,
                     y_align: Clutter.ActorAlign.CENTER,
@@ -1932,18 +1954,24 @@ export default class SnmpBarExtension extends Extension {
                     style: `margin-right: 5px; color: ${textColor}; opacity: 0.7;`,
                 });
                 const uptimeLabel = new St.Label({
-                    text: conn.uptime_formatted,
+                    text: conn.uptime_formatted || '',
                     style: `color: ${textColor}; font-size: 11px; opacity: 0.85; font-weight: 500;`,
                 });
                 uptimeRow.add_child(uptimeIcon);
                 uptimeRow.add_child(uptimeLabel);
                 cardBox.add_child(uptimeRow);
-                live(d => { uptimeLabel.text = connOf(d).uptime_formatted; });
+                const showUptimeRow = c => {
+                    uptimeLabel.text = c.uptime_formatted || '';
+                    uptimeRow.visible = !!c.uptime_formatted;
+                    titleRow.style = c.uptime_formatted ? '' : 'margin-bottom: 6px;';
+                };
+                showUptimeRow(conn);
+                live(d => showUptimeRow(connOf(d)));
             } else {
-                titleRow.style = (titleRow.style || '') + ' margin-bottom: 6px;';
+                titleRow.style = 'margin-bottom: 6px;';
             }
 
-            if (conn.error) {
+            {
                 const errorColor = isDarkMode ? '#f66151' : '#c01c28';
                 const errorRow = new St.BoxLayout({
                     vertical: false,
@@ -1956,11 +1984,16 @@ export default class SnmpBarExtension extends Extension {
                     style: `margin-right: 5px; color: ${errorColor};`,
                 }));
                 const errorLabel = new St.Label({
-                    text: conn.error,
+                    text: conn.error || '',
                     style: `color: ${errorColor}; font-size: 11px; font-weight: 600;`,
                 });
                 errorRow.add_child(errorLabel);
-                live(d => { errorLabel.text = connOf(d).error; });
+                const showError = c => {
+                    errorLabel.text = c.error || '';
+                    errorRow.visible = !!c.error;
+                };
+                showError(conn);
+                live(d => showError(connOf(d)));
                 cardBox.add_child(errorRow);
             }
 
@@ -2314,22 +2347,30 @@ export default class SnmpBarExtension extends Extension {
                     topRow.add_child(nameLabel);
                     topRow.add_child(statusLabel);
 
-                    if (iface.has_threat) {
+                    {
                         const warnIcon = new St.Icon({
                             icon_name: 'dialog-warning-symbolic',
                             icon_size: 13,
                             style: `color: ${isDarkMode ? '#f66151' : '#c01c28'}; margin-left: 6px;`,
                         });
                         topRow.add_child(warnIcon);
+                        warnIcon.visible = !!iface.has_threat;
+                        live(d => { warnIcon.visible = !!ifaceOf(d).has_threat; });
                     }
 
-                    if (showIfaceUptime && iface.is_up && iface.uptime_str) {
+                    if (showIfaceUptime) {
                         const ifaceUptimeLabel = new St.Label({
-                            text: ` (${iface.uptime_str})`,
+                            text: '',
                             style: `color: ${textColor}; font-size: 11px; opacity: 0.75; margin-left: 4px;`,
                         });
                         topRow.add_child(ifaceUptimeLabel);
-                        live(d => { ifaceUptimeLabel.text = ` (${ifaceOf(d).uptime_str})`; });
+                        const showIfaceTime = i => {
+                            const shown = !!(i.is_up && i.uptime_str);
+                            ifaceUptimeLabel.text = shown ? ` (${i.uptime_str})` : '';
+                            ifaceUptimeLabel.visible = shown;
+                        };
+                        showIfaceTime(iface);
+                        live(d => showIfaceTime(ifaceOf(d)));
                     }
 
                     singleIfaceBox.add_child(topRow);
